@@ -72,55 +72,91 @@ echo "[+] Java:      $(java -version 2>&1 | head -n 1)"
 APKTOOL_JAR="${TOOLS_DIR}/apktool.jar"
 if [ ! -f "${APKTOOL_JAR}" ]; then
     echo "[+] Downloading Apktool v3.0.3..."
-    curl -sL -o "${APKTOOL_JAR}" "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar"
+    curl -fsSL --retry 3 --retry-delay 2 -o "${APKTOOL_JAR}" "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar"
 fi
 
-# 4. Resolve Target Upstream Release
-if [ -z "${TARGET_TAG}" ]; then
-    echo "[+] Querying latest release from ${UPSTREAM_REPO}..."
-    TARGET_TAG=$(curl -sL "https://api.github.com/repos/${UPSTREAM_REPO}/releases" | python3 -c '
-import sys, json
+# 4. Resolve Target Upstream Release and Download URL
+RELEASE_META=$(UPSTREAM_REPO="${UPSTREAM_REPO}" TARGET_TAG="${TARGET_TAG}" python3 - << 'EOF'
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+upstream_repo = os.environ["UPSTREAM_REPO"]
+target_tag = os.environ.get("TARGET_TAG", "").strip()
+gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+
+headers = {
+    "Accept": "application/vnd.github+json",
+    "User-Agent": "magisk-installerx-aosp-builder",
+}
+if gh_token:
+    headers["Authorization"] = f"Bearer {gh_token}"
+
+def fetch_json(url):
+    last_error = None
+    for attempt in range(1, 4):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace").strip()
+            last_error = f"HTTP {e.code} for {url}: {body}"
+            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(2 * attempt)
+                continue
+            raise RuntimeError(last_error) from e
+        except urllib.error.URLError as e:
+            last_error = f"Network error for {url}: {e}"
+            if attempt < 3:
+                time.sleep(2 * attempt)
+                continue
+            raise RuntimeError(last_error) from e
+    raise RuntimeError(last_error or f"Failed to fetch {url}")
+
+def find_online_apk(release):
+    for asset in release.get("assets", []):
+        name = asset.get("name", "")
+        if name.endswith(".apk") and "online" in name:
+            return asset.get("browser_download_url", ""), name
+    return "", ""
+
 try:
-    data = json.load(sys.stdin)
-    for rel in data:
-        for asset in rel.get("assets", []):
-            name = asset.get("name", "")
-            if name.endswith(".apk") and "online" in name:
-                print(rel.get("tag_name", ""))
+    if target_tag:
+        encoded_tag = urllib.parse.quote(target_tag, safe="")
+        rel = fetch_json(f"https://api.github.com/repos/{upstream_repo}/releases/tags/{encoded_tag}")
+        url, name = find_online_apk(rel)
+        if not url:
+            print(f"[-] Error: No online APK asset found in release {target_tag}!", file=sys.stderr)
+            sys.exit(1)
+        print(f"{target_tag}|{url}|{name}")
+    else:
+        releases = fetch_json(f"https://api.github.com/repos/{upstream_repo}/releases")
+        for rel in releases:
+            url, name = find_online_apk(rel)
+            if url:
+                print(f"{rel.get('tag_name', '')}|{url}|{name}")
                 sys.exit(0)
-except Exception:
-    pass
-')
-fi
+        print(f"[-] Error: No release with online APK asset found in {upstream_repo}!", file=sys.stderr)
+        sys.exit(1)
+except Exception as exc:
+    print(f"[-] Error querying GitHub API: {exc}", file=sys.stderr)
+    sys.exit(1)
+EOF
+)
 
-if [ -z "${TARGET_TAG}" ]; then
-    echo "[-] Error: Unable to determine target upstream release tag!" >&2
+IFS='|' read -r TARGET_TAG DOWNLOAD_URL APK_FILENAME <<< "${RELEASE_META}"
+
+if [ -z "${TARGET_TAG}" ] || [ -z "${DOWNLOAD_URL}" ] || [ -z "${APK_FILENAME}" ]; then
+    echo "[-] Error: Incomplete release metadata returned!" >&2
     exit 1
 fi
 
 echo "[+] Target Release Tag: ${TARGET_TAG}"
-
-# 5. Fetch Download URL
-DOWNLOAD_INFO=$(curl -sL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${TARGET_TAG}" | python3 -c '
-import sys, json
-try:
-    data = json.load(sys.stdin)
-    for asset in data.get("assets", []):
-        name = asset.get("name", "")
-        if name.endswith(".apk") and "online" in name:
-            url = asset.get("browser_download_url")
-            print(f"{url}|{name}")
-            sys.exit(0)
-except Exception:
-    pass
-')
-
-if [ -z "${DOWNLOAD_INFO}" ]; then
-    echo "[-] Error: Could not find online APK asset for tag ${TARGET_TAG}!" >&2
-    exit 1
-fi
-
-IFS='|' read -r DOWNLOAD_URL APK_FILENAME <<< "${DOWNLOAD_INFO}"
 echo "[+] APK Asset:   ${APK_FILENAME}"
 echo "[+] Download URL: ${DOWNLOAD_URL}"
 
@@ -129,7 +165,7 @@ trap 'rm -rf "${TEMP_DIR}"' EXIT
 
 RAW_APK="${TEMP_DIR}/${APK_FILENAME}"
 echo "[+] Downloading official upstream APK..."
-curl -sL -o "${RAW_APK}" "${DOWNLOAD_URL}"
+curl -fsSL --retry 3 --retry-delay 2 -o "${RAW_APK}" "${DOWNLOAD_URL}"
 
 # 6. Setup Signing Keystore
 KEYSTORE_FILE="${TEMP_DIR}/signing.jks"
